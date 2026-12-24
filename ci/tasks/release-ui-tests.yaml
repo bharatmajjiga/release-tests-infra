@@ -100,6 +100,11 @@ spec:
           value: $(context.taskRun.name)
         - name: TASKRUN_NAMESPACE
           value: $(context.taskRun.namespace)
+        # Data-only channel for pytest args (avoid embedding Tekton params in Bash syntax).
+        - name: MARKERS
+          value: $(params.MARKERS)
+        - name: PYTEST_ARGS
+          value: $(params.PYTEST_ARGS)
       script: |
         #!/usr/bin/env bash
         set -euo pipefail
@@ -110,6 +115,26 @@ spec:
 
         taskRunName="${TASKRUN_NAME}"
         status=fail
+        LOG_FILE=""
+
+        log() {
+          # Echo to stdout and append to the results log when available (no secrets).
+          echo "$@"
+          [[ -n "${LOG_FILE:-}" ]] && echo "$@" >> "$LOG_FILE"
+        }
+
+        safe_artifact_basename() {
+          # Strip HTML/path metacharacters so public GCS index cannot treat names as markup.
+          local base="$1"
+          base="${base//\//_}"
+          base="${base//\\/_}"
+          base="${base//</_}"
+          base="${base//>/_}"
+          base="${base//\"/_}"
+          base="${base//\'/_}"
+          base="${base//&/_}"
+          printf '%s' "$base"
+        }
 
         upload_recordings_on_failure() {
           case "$(printf '%s' "$(params.UPLOAD_RECORDINGS_ON_FAILURE)" | tr '[:upper:]' '[:lower:]')" in
@@ -131,19 +156,28 @@ spec:
               if [[ "$f" == *.webm ]] && [[ "$upload_webm" != true ]]; then
                 continue
               fi
-              base="$(basename "$f")"
-              dest="${RESULTS_DIR}/${base}"
-              if [[ -e "$dest" ]]; then
-                parent="$(basename "$(dirname "$f")")"
-                dest="${RESULTS_DIR}/${parent}-${base}"
-              fi
+              # Unique dest from full path under ARTIFACTS_DIR (avoids nested basename collisions).
+              rel="${f#"${ARTIFACTS_DIR}/"}"
+              flat="$(safe_artifact_basename "${rel//\//-}")"
+              dest="${RESULTS_DIR}/${flat}"
+              n=1
+              while [[ -e "$dest" ]]; do
+                ext="${flat##*.}"
+                stem="${flat%.*}"
+                if [[ "$stem" == "$flat" ]]; then
+                  dest="${RESULTS_DIR}/${flat}-${n}"
+                else
+                  dest="${RESULTS_DIR}/${stem}-${n}.${ext}"
+                fi
+                n=$((n + 1))
+              done
               cp -f "$f" "$dest"
             done < <(find "$ARTIFACTS_DIR" -type f \( -iname '*.png' -o -iname '*.webm' \) -print0 2>/dev/null)
             if [[ "$upload_webm" != true ]]; then
               if upload_recordings_on_failure; then
-                echo "Tests passed — skipping recording upload (screenshots only if present)"
+                log "Tests passed — skipping recording upload (screenshots only if present)"
               else
-                echo "UPLOAD_RECORDINGS_ON_FAILURE=false — skipping recording upload"
+                log "UPLOAD_RECORDINGS_ON_FAILURE=false — skipping recording upload"
               fi
             fi
           fi
@@ -153,26 +187,35 @@ spec:
         resolved=$(oc get taskrun "${TASKRUN_NAME}" -n "${TASKRUN_NAMESPACE}" \
           -o json 2>/dev/null | jq -r '.metadata.labels["tekton.dev/pipelineTask"] // empty' || true)
         [[ -n "$resolved" ]] && taskRunName="$resolved"
-        echo "Resolved pipelineTask name: ${taskRunName}"
+
+        # Open the diagnostic log before credential / console checks so early failures upload a .log.
+        LOG_FILE="${RESULTS_DIR}/${taskRunName}.log"
+        {
+          echo "=== release-ui-tests ==="
+          echo "Started: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "pipelineTask: ${taskRunName}"
+          echo "--- preflight ---"
+        } > "$LOG_FILE"
+        log "Resolved pipelineTask name: ${taskRunName}"
 
         export API_URL="$(params.API_URL)"
         API_URL="${API_URL:-${APISERVER:-}}"
         export API_URL
         [[ -n "${API_URL}" ]] || {
-          echo "ERROR: API_URL is required (set in env / PipelineRun param, or api-url in cluster secret)"
+          log "ERROR: API_URL is required (set in env / PipelineRun param, or api-url in cluster secret)"
           exit 1
         }
 
         ADMIN_NAME=${ADMIN_NAME:-$(params.CONSOLE_USERNAME)}
         ADMIN_NAME=${ADMIN_NAME:-kubeadmin}
         if [[ -n "${ADMIN_PASSWORD:-}" ]]; then
-          echo "Logging in to cluster $(params.CLUSTER_NAME) as '${ADMIN_NAME}'"
+          log "Logging in to cluster $(params.CLUSTER_NAME) as '${ADMIN_NAME}'"
           oc login -u "$ADMIN_NAME" -p "$ADMIN_PASSWORD" "$API_URL" --insecure-skip-tls-verify=true
         elif [[ -n "${ADMIN_TOKEN:-}" ]]; then
-          echo "Logging in to cluster $(params.CLUSTER_NAME) with token"
+          log "Logging in to cluster $(params.CLUSTER_NAME) with token"
           oc login --token="$ADMIN_TOKEN" "$API_URL" --insecure-skip-tls-verify=true
         else
-          echo "ERROR: no credentials — set kubeadmin-password or admin-token in cluster secret"
+          log "ERROR: no credentials — set kubeadmin-password or admin-token in cluster secret"
           exit 1
         fi
 
@@ -181,7 +224,7 @@ spec:
           CONSOLE_URL="$(oc whoami --show-console 2>/dev/null || true)"
         fi
         [[ -n "${CONSOLE_URL}" ]] || {
-          echo "ERROR: CONSOLE_URL is required (set in env / PipelineRun param)"
+          log "ERROR: CONSOLE_URL is required (set in env / PipelineRun param)"
           exit 1
         }
         export CONSOLE_USERNAME="$(params.CONSOLE_USERNAME)"
@@ -194,6 +237,13 @@ spec:
         export CAPTURE_RECORDINGS="$(params.CAPTURE_RECORDINGS)"
         export ARTIFACTS_DIR
 
+        # AUTH_TYPE=kube:admin needs a console password; fail early if the secret only has a token.
+        if [[ -z "${CONSOLE_PASSWORD}" ]]; then
+          log "ERROR: CONSOLE_PASSWORD is empty (cluster secret missing kubeadmin-password)."
+          log "  UI browser login requires a password; OC_TOKEN / admin-token alone is not enough."
+          exit 1
+        fi
+
         # Infra installs OSP today; PipelineRun should pass INSTALL_PIPELINES_OPERATOR=false.
         # Logging/serverless flags are forwarded for framework use when implemented.
         export OPERATOR_VERSION="$(params.OPERATOR_VERSION)"
@@ -205,45 +255,40 @@ spec:
         export INSTALL_LOGGING_OPERATOR="$(params.INSTALL_LOGGING_OPERATOR)"
         export INSTALL_SERVERLESS_OPERATOR="$(params.INSTALL_SERVERLESS_OPERATOR)"
 
-        echo "API_URL=${API_URL}"
-        echo "CONSOLE_URL=${CONSOLE_URL}"
-        echo "CONSOLE_USERNAME=${CONSOLE_USERNAME}"
-        echo "ARTIFACTS_DIR=${ARTIFACTS_DIR}"
-        echo "AUTH_TYPE=${AUTH_TYPE}"
-        echo "OPERATOR_VERSION=${OPERATOR_VERSION}  ENVIRONMENT=${OPERATOR_ENVIRONMENT}  CHANNEL=${CHANNEL}"
-        echo "INSTALL_PIPELINES_OPERATOR=${INSTALL_PIPELINES_OPERATOR}  OSP_INSTALL_METHOD=${OSP_INSTALL_METHOD}"
-        echo "INSTALL_LOGGING_OPERATOR=${INSTALL_LOGGING_OPERATOR}"
-        echo "INSTALL_SERVERLESS_OPERATOR=${INSTALL_SERVERLESS_OPERATOR}"
-        echo "Markers: $(params.MARKERS)"
+        MARKERS="${MARKERS:-sanity}"
+        # Parse PYTEST_ARGS as data (shlex), never eval / unquoted expand into the shell.
+        pytest_cmd=(pytest -m "${MARKERS}")
+        if [[ -n "${PYTEST_ARGS:-}" ]]; then
+          mapfile -d '' -t _pytest_extra < <(
+            python3 -c 'import shlex,sys; print("\0".join(shlex.split(sys.argv[1])), end="")' "${PYTEST_ARGS}"
+          ) || true
+          if ((${#_pytest_extra[@]})); then
+            pytest_cmd+=("${_pytest_extra[@]}")
+          fi
+        fi
+        pytest_cmd+=(--junitxml="${RESULTS_DIR}/${taskRunName}.xml")
 
-        [[ -d tests ]] || { echo "ERROR: release-ui-tests repo not ready (missing tests/)"; ls -la; exit 1; }
+        log "markers: ${MARKERS}"
+        log "auth_type: ${AUTH_TYPE}"
+        log "OPERATOR_VERSION: ${OPERATOR_VERSION}"
+        log "OPERATOR_ENVIRONMENT: ${OPERATOR_ENVIRONMENT}"
+        log "CHANNEL: ${CHANNEL}"
+        log "KONFLUX_INDEX_IMAGE: ${KONFLUX_INDEX_IMAGE}"
+        log "INSTALL_PIPELINES_OPERATOR: ${INSTALL_PIPELINES_OPERATOR}"
+        log "OSP_INSTALL_METHOD: ${OSP_INSTALL_METHOD}"
+        log "INSTALL_LOGGING_OPERATOR: ${INSTALL_LOGGING_OPERATOR}"
+        log "INSTALL_SERVERLESS_OPERATOR: ${INSTALL_SERVERLESS_OPERATOR}"
+        log "API_URL: ${API_URL}"
+        log "CONSOLE_URL: ${CONSOLE_URL}"
+        log "CONSOLE_USERNAME: ${CONSOLE_USERNAME}"
+        log "ARTIFACTS_DIR: ${ARTIFACTS_DIR}"
+        log "Command: ${pytest_cmd[*]}"
+        log "--- pytest ---"
 
-        LOG_FILE="${RESULTS_DIR}/${taskRunName}.log"
-        {
-          echo "=== release-ui-tests ==="
-          echo "Started: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "pipelineTask: ${taskRunName}"
-          echo "markers: $(params.MARKERS)"
-          echo "auth_type: ${AUTH_TYPE}"
-          echo "OPERATOR_VERSION: ${OPERATOR_VERSION}"
-          echo "OPERATOR_ENVIRONMENT: ${OPERATOR_ENVIRONMENT}"
-          echo "CHANNEL: ${CHANNEL}"
-          echo "KONFLUX_INDEX_IMAGE: ${KONFLUX_INDEX_IMAGE}"
-          echo "INSTALL_PIPELINES_OPERATOR: ${INSTALL_PIPELINES_OPERATOR}"
-          echo "OSP_INSTALL_METHOD: ${OSP_INSTALL_METHOD}"
-          echo "INSTALL_LOGGING_OPERATOR: ${INSTALL_LOGGING_OPERATOR}"
-          echo "INSTALL_SERVERLESS_OPERATOR: ${INSTALL_SERVERLESS_OPERATOR}"
-          echo "API_URL: ${API_URL}"
-          echo "CONSOLE_URL: ${CONSOLE_URL}"
-          echo "Command: pytest -m $(params.MARKERS) $(params.PYTEST_ARGS)"
-          echo "---"
-        } > "$LOG_FILE"
+        [[ -d tests ]] || { log "ERROR: release-ui-tests repo not ready (missing tests/)"; ls -la; exit 1; }
 
         set +e
-        # shellcheck disable=SC2086
-        pytest -m "$(params.MARKERS)" $(params.PYTEST_ARGS) \
-          --junitxml="${RESULTS_DIR}/${taskRunName}.xml" \
-          2>&1 | tee -a "$LOG_FILE"
+        "${pytest_cmd[@]}" 2>&1 | tee -a "$LOG_FILE"
         exit_code=${PIPESTATUS[0]}
         set -e
 
@@ -257,7 +302,7 @@ spec:
           status=pass
         else
           status=fail
-          echo "pytest exited with code ${exit_code} (see ${LOG_FILE})"
+          log "pytest exited with code ${exit_code} (see ${LOG_FILE})"
           if [[ "$(params.FAIL_ON_ERROR)" == "true" || "$(params.FAIL_ON_ERROR)" == "True" ]]; then
             exit "$exit_code"
           fi

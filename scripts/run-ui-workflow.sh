@@ -12,9 +12,24 @@ ENV_FILE="${ENV_FILE:-$REPO_ROOT/env/.env.acceptance-ui}"
 }
 export ENV_FILE
 set -a; source "$ENV_FILE"; set +a
+# Match create-secrets / create-pipelinerun-ui secret naming.
+INSTALLER="${INSTALLER:-none}"
+CLUSTER_NAME="${CLUSTER_NAME#cluster-}"
+export INSTALLER CLUSTER_NAME
 
 # shellcheck source=hack/cluster-login.sh
 source "$HACK_DIR/cluster-login.sh"
+
+# UI workflow targets an existing cluster only. Provision first (e.g.
+# provision-cluster-local.sh), then set INSTALLER=none in env/.env.acceptance-ui.
+if is_provisioned_installer; then
+  echo "ERROR: INSTALLER=${INSTALLER} is not supported for the UI workflow." >&2
+  echo "  Provision the cluster first (e.g. ./scripts/hack/provision-cluster-local.sh)," >&2
+  echo "  copy .clusters/<name>/cluster.env into env/.env.acceptance-ui (INSTALLER=none)," >&2
+  echo "  then re-run." >&2
+  exit 1
+fi
+
 validate_cluster_env || exit 1
 
 [[ -n "${API_URL:-}${APISERVER:-}" ]] || {
@@ -29,8 +44,9 @@ validate_cluster_env || exit 1
   echo "ERROR: CONSOLE_USERNAME required in $ENV_FILE for UI tests" >&2
   exit 1
 }
-[[ -n "${CONSOLE_PASSWORD:-}${KUBEADMIN_PASSWORD:-}${OC_TOKEN:-}" ]] || {
-  echo "ERROR: CONSOLE_PASSWORD (or OC_TOKEN) required in $ENV_FILE for UI tests" >&2
+# Browser login uses AUTH_TYPE=kube:admin — password required (token alone is not enough).
+[[ -n "${CONSOLE_PASSWORD:-}${KUBEADMIN_PASSWORD:-}" ]] || {
+  echo "ERROR: CONSOLE_PASSWORD (or KUBEADMIN_PASSWORD) required in $ENV_FILE for UI tests" >&2
   exit 1
 }
 
@@ -51,8 +67,20 @@ echo "============================================================"
 
 cluster_login
 
+NS="${NAMESPACE:-pipelines-ci}"
+# Refuse / rotate a stale cluster-* secret before create-secrets skips an existing one.
+if cluster_secret_exists "$NS"; then
+  echo "=== Validating existing cluster secret ==="
+  validate_ui_cluster_secret "$NS" || exit 1
+fi
+
 echo "=== Step 1: Create secrets ==="
 "$HACK_DIR/create-secrets.sh"
+
+# Re-validate after create (covers force-delete + recreate path).
+if cluster_secret_exists "$NS"; then
+  validate_ui_cluster_secret "$NS" || exit 1
+fi
 
 if is_enabled "${INSTALL_LOGGING_OPERATOR:-false}"; then
   echo "=== Installing Logging operator ==="

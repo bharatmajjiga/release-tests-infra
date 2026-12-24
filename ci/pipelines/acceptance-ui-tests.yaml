@@ -256,28 +256,6 @@ spec:
       workspace: data
       subPath: results
 
-  - name: send-slack-notification
-    params:
-      - name: IMAGE
-        value: $(params.POST_TEST_IMAGE)
-      - name: ENABLED
-        value: $(params.SEND_SLACK_NOTIFICATION)
-      - name: MESSAGE
-        value: |
-          <icon> UI pipeline run <pr_name> *<run_status>* <icon> <<logs_url>|logs> <failed_suites>
-    runAfter:
-      - release-ui-tests
-    taskRef:
-      name: send-slack-notification
-    when:
-      - input: $(params.SEND_SLACK_NOTIFICATION)
-        operator: in
-        values: ["true", "True"]
-    workspaces:
-      - name: results
-        workspace: data
-        subPath: results
-
   finally:
     - name: upload-artifacts-gcs
       onError: continue
@@ -289,6 +267,29 @@ spec:
           value: $(params.OPERATOR_VERSION)
       taskRef:
         name: upload-artifacts-gcs
+      workspaces:
+        - name: results
+          workspace: data
+          subPath: results
+
+    - name: send-slack-notification
+      onError: continue
+      params:
+        - name: IMAGE
+          value: $(params.POST_TEST_IMAGE)
+        - name: ENABLED
+          value: $(params.SEND_SLACK_NOTIFICATION)
+        - name: AGGREGATE_TASKS_STATUS
+          value: "$(tasks.status)"
+        - name: MESSAGE
+          value: |
+            <icon> UI pipeline run <pr_name> *<run_status>* <icon> <<logs_url>|logs> <failed_suites>
+      taskRef:
+        name: send-slack-notification
+      when:
+        - input: $(params.SEND_SLACK_NOTIFICATION)
+          operator: in
+          values: ["true", "True"]
       workspaces:
         - name: results
           workspace: data

@@ -61,6 +61,10 @@ load_env() {
   load_post_test_flags
   # shellcheck source=cluster-login.sh
   source "$SCRIPT_DIR/cluster-login.sh"
+  # Defaults under set -u; match create-secrets / cluster_secret_name (strip leading cluster-).
+  INSTALLER="${INSTALLER:-none}"
+  CLUSTER_NAME="${CLUSTER_NAME#cluster-}"
+  export INSTALLER CLUSTER_NAME
 }
 
 ci_config_get() {
@@ -87,14 +91,17 @@ print(v, end='')
 }
 
 detect_ocp_minor() {
-  local raw=""
-  if [[ "${OPENSHIFT_VERSION:-}" =~ ^([0-9]+)\.([0-9]+) ]]; then
+  local raw="${OPENSHIFT_VERSION:-}"
+  # Match major.minor anywhere: 4.19, stable-4.19, candidate-4.20.1 (not only ^digits).
+  if [[ "$raw" =~ ([0-9]+)\.([0-9]+) ]]; then
     printf '%s.%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
     return 0
   fi
-  if command -v oc &>/dev/null; then
+  # UI is existing-cluster only: fall back to the cluster we are logged into.
+  # Bare OPENSHIFT_VERSION=stable (no digits) needs this, or an explicit GIT_UI_TESTS_BRANCH.
+  if is_existing_cluster && command -v oc &>/dev/null; then
     raw=$(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null || true)
-    if [[ "$raw" =~ ^([0-9]+)\.([0-9]+) ]]; then
+    if [[ "$raw" =~ ([0-9]+)\.([0-9]+) ]]; then
       printf '%s.%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
       return 0
     fi
@@ -130,29 +137,6 @@ resolve_from_ci_config() {
   fi
 }
 
-write_workspace_spec() {
-  local size="${PIPELINE_WORKSPACE_SIZE:-5Gi}"
-  local mode="${PIPELINE_WORKSPACE_ACCESS_MODE:-ReadWriteOnce}"
-  local sc="${PIPELINE_WORKSPACE_STORAGE_CLASS:-}"
-  cat <<EOF
-    - name: data
-      volumeClaimTemplate:
-        metadata:
-          labels:
-            app: release-tests-infra
-            release-tests-infra/pvc-role: pipelinerun-workspace
-        spec:
-          accessModes:
-            - ${mode}
-          resources:
-            requests:
-              storage: ${size}
-EOF
-  if [[ -n "$sc" ]]; then
-    printf '          storageClassName: %s\n' "$sc"
-  fi
-}
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
@@ -162,10 +146,15 @@ Usage: $0
 Creates an acceptance-ui-tests PipelineRun and exits immediately.
 Env file: ENV_FILE=env/.env.acceptance-ui (default)
 
-OSP / logging / serverless install is handled inside release-ui-tests (flags are
-passed through as Pipeline params / env). Infra no longer runs release-tests install.
+UI targets an existing cluster only (INSTALLER=none / cluster-platforms).
+OSP / logging / serverless install is handled by the infra workflow
+(setup-pipelines-ci / run-ui-workflow); this script always passes
+INSTALL_PIPELINES_OPERATOR=false to the framework.
 
-The pipeline finally task cleanup-pipelinerun removes the PipelineRun after optional slack notification.
+Params (including PYTEST_ARGS with embedded quotes) are YAML-serialized safely.
+Default KEEP_CLUSTER=true for the existing-cluster UI path.
+
+FORCE_CLUSTER_SECRET=true rotates a mismatched cluster-\${CLUSTER_NAME} secret.
 Workspace PVC cleanup: ./scripts/hack/cleanup-pipeline-pvcs.sh --finished
 EOF
       exit 0 ;;
@@ -178,96 +167,119 @@ write_pipelinerun() {
   pr="$(mktemp "${TMPDIR:-/tmp}/pipelinerun-ui.XXXXXX")"
   trap 'rm -f "$pr"' RETURN
 
-  cat > "$pr" <<EOF
-apiVersion: tekton.dev/v1
-kind: PipelineRun
-metadata:
-  generateName: ${PREFIX}
-spec:
-  pipelineRef:
-    name: acceptance-ui-tests
-  params:
-    - name: INSTALLER
-      value: "${INSTALLER:-cluster-platforms}"
-    - name: BASE_DOMAIN
-      value: "${BASE_DOMAIN:-aws.ospqa.com}"
-    - name: AWS_REGION
-      value: "${AWS_REGION:-us-east-2}"
-    - name: AZURE_LOCATION
-      value: "${AZURE_LOCATION:-eastus}"
-    - name: OPENSHIFT_VERSION
-      value: "${OPENSHIFT_VERSION:-stable}"
-    - name: KEEP_CLUSTER
-      value: "${KEEP_CLUSTER:-false}"
-    - name: CLUSTER_LIFETIME
-      value: "${CLUSTER_LIFETIME:-6h}"
-    - name: ARCH
-      value: "${ARCH:-linux/amd64}"
-    - name: CHANNEL
-      value: "${CHANNEL}"
-    - name: CLUSTER_NAME
-      value: "${CLUSTER_NAME}"
-    - name: API_URL
-      value: "${API_URL:-${APISERVER}}"
-    - name: CONSOLE_URL
-      value: "${CONSOLE_URL}"
-    - name: CONSOLE_USERNAME
-      value: "${CONSOLE_USERNAME:-${KUBEADMIN_USER:-kubeadmin}}"
-    - name: GIT_UI_TESTS_URI
-      value: "${GIT_UI_TESTS_URI:-https://github.com/openshift-pipelines/release-ui-tests.git}"
-    - name: GIT_UI_TESTS_BRANCH
-      value: "${GIT_UI_TESTS_BRANCH:-}"
-    - name: UI_IMAGE
-      value: "${UI_IMAGE:-quay.io/openshift-pipeline/ui-ci:latest}"
-    - name: INSTALL_PIPELINES_OPERATOR
-      value: "false"
-    - name: OSP_INSTALL_METHOD
-      value: "${OSP_INSTALL_METHOD:-ui}"
-    - name: INSTALL_LOGGING_OPERATOR
-      value: "${INSTALL_LOGGING_OPERATOR:-false}"
-    - name: INSTALL_SERVERLESS_OPERATOR
-      value: "${INSTALL_SERVERLESS_OPERATOR:-false}"
-    - name: SETUP_TESTING_ACCOUNTS
-      value: "${SETUP_TESTING_ACCOUNTS:-false}"
-    - name: KONFLUX_INDEX_IMAGE
-      value: "${KONFLUX_INDEX_IMAGE:-}"
-    - name: OPERATOR_ENVIRONMENT
-      value: "${OPERATOR_ENVIRONMENT:-pre-stage}"
-    - name: OPERATOR_VERSION
-      value: "${OPERATOR_VERSION}"
-    - name: GIT_INFRA_BRANCH
-      value: "${GIT_INFRA_BRANCH:-main}"
-    - name: MARKERS
-      value: "${MARKERS}"
-    - name: PYTEST_ARGS
-      value: "${PYTEST_ARGS:-}"
-    - name: APP_TIMEOUT
-      value: "${APP_TIMEOUT:-90000}"
-    - name: AUTH_TYPE
-      value: "${AUTH_TYPE:-kube:admin}"
-    - name: CAPTURE_SCREENSHOTS
-      value: "${CAPTURE_SCREENSHOTS:-true}"
-    - name: CAPTURE_RECORDINGS
-      value: "${CAPTURE_RECORDINGS:-true}"
-    - name: UPLOAD_RECORDINGS_ON_FAILURE
-      value: "${UPLOAD_RECORDINGS_ON_FAILURE:-false}"
-    - name: SEND_SLACK_NOTIFICATION
-      value: "${SEND_SLACK_NOTIFICATION}"
-  timeouts:
-    pipeline: 3h
-  workspaces:
-EOF
-  write_workspace_spec >> "$pr"
+  # Serialize params with PyYAML so embedded quotes in PYTEST_ARGS/MARKERS stay valid YAML.
+  # UI targets an existing cluster — default KEEP_CLUSTER=true so finally destroy is a no-op.
+  KEEP_CLUSTER="$(normalize_bool "${KEEP_CLUSTER:-true}")"
+  export KEEP_CLUSTER
+  export PREFIX NS
+  export INSTALLER BASE_DOMAIN AWS_REGION AZURE_LOCATION OPENSHIFT_VERSION CLUSTER_LIFETIME ARCH
+  export CHANNEL CLUSTER_NAME API_URL APISERVER CONSOLE_URL CONSOLE_USERNAME KUBEADMIN_USER
+  export GIT_UI_TESTS_URI GIT_UI_TESTS_BRANCH UI_IMAGE OSP_INSTALL_METHOD
+  export INSTALL_LOGGING_OPERATOR INSTALL_SERVERLESS_OPERATOR SETUP_TESTING_ACCOUNTS
+  export KONFLUX_INDEX_IMAGE OPERATOR_ENVIRONMENT OPERATOR_VERSION GIT_INFRA_BRANCH
+  export MARKERS PYTEST_ARGS APP_TIMEOUT AUTH_TYPE CAPTURE_SCREENSHOTS CAPTURE_RECORDINGS
+  export UPLOAD_RECORDINGS_ON_FAILURE SEND_SLACK_NOTIFICATION
+  export PIPELINE_WORKSPACE_SIZE PIPELINE_WORKSPACE_ACCESS_MODE PIPELINE_WORKSPACE_STORAGE_CLASS
+
+  python3 - "$pr" <<'PY'
+import os, sys
+import yaml
+
+out = sys.argv[1]
+
+def env(key, default=""):
+    return os.environ.get(key, default)
+
+params = [
+    ("INSTALLER", env("INSTALLER", "none")),
+    ("BASE_DOMAIN", env("BASE_DOMAIN", "aws.ospqa.com")),
+    ("AWS_REGION", env("AWS_REGION", "us-east-2")),
+    ("AZURE_LOCATION", env("AZURE_LOCATION", "eastus")),
+    ("OPENSHIFT_VERSION", env("OPENSHIFT_VERSION", "stable")),
+    ("KEEP_CLUSTER", env("KEEP_CLUSTER", "true")),
+    ("CLUSTER_LIFETIME", env("CLUSTER_LIFETIME", "6h")),
+    ("ARCH", env("ARCH", "linux/amd64")),
+    ("CHANNEL", env("CHANNEL")),
+    ("CLUSTER_NAME", env("CLUSTER_NAME")),
+    ("API_URL", env("API_URL") or env("APISERVER")),
+    ("CONSOLE_URL", env("CONSOLE_URL")),
+    ("CONSOLE_USERNAME", env("CONSOLE_USERNAME") or env("KUBEADMIN_USER", "kubeadmin")),
+    ("GIT_UI_TESTS_URI", env("GIT_UI_TESTS_URI", "https://github.com/openshift-pipelines/release-ui-tests.git")),
+    ("GIT_UI_TESTS_BRANCH", env("GIT_UI_TESTS_BRANCH")),
+    ("UI_IMAGE", env("UI_IMAGE", "quay.io/openshift-pipeline/ui-ci:latest")),
+    ("INSTALL_PIPELINES_OPERATOR", "false"),
+    ("OSP_INSTALL_METHOD", env("OSP_INSTALL_METHOD", "ui")),
+    ("INSTALL_LOGGING_OPERATOR", env("INSTALL_LOGGING_OPERATOR", "false")),
+    ("INSTALL_SERVERLESS_OPERATOR", env("INSTALL_SERVERLESS_OPERATOR", "false")),
+    ("SETUP_TESTING_ACCOUNTS", env("SETUP_TESTING_ACCOUNTS", "false")),
+    ("KONFLUX_INDEX_IMAGE", env("KONFLUX_INDEX_IMAGE")),
+    ("OPERATOR_ENVIRONMENT", env("OPERATOR_ENVIRONMENT", "pre-stage")),
+    ("OPERATOR_VERSION", env("OPERATOR_VERSION")),
+    ("GIT_INFRA_BRANCH", env("GIT_INFRA_BRANCH", "main")),
+    ("MARKERS", env("MARKERS", "sanity")),
+    ("PYTEST_ARGS", env("PYTEST_ARGS")),
+    ("APP_TIMEOUT", env("APP_TIMEOUT", "90000")),
+    ("AUTH_TYPE", env("AUTH_TYPE", "kube:admin")),
+    ("CAPTURE_SCREENSHOTS", env("CAPTURE_SCREENSHOTS", "true")),
+    ("CAPTURE_RECORDINGS", env("CAPTURE_RECORDINGS", "true")),
+    ("UPLOAD_RECORDINGS_ON_FAILURE", env("UPLOAD_RECORDINGS_ON_FAILURE", "false")),
+    ("SEND_SLACK_NOTIFICATION", env("SEND_SLACK_NOTIFICATION", "false")),
+]
+
+workspace = {
+    "name": "data",
+    "volumeClaimTemplate": {
+        "metadata": {
+            "labels": {
+                "app": "release-tests-infra",
+                "release-tests-infra/pvc-role": "pipelinerun-workspace",
+            }
+        },
+        "spec": {
+            "accessModes": [env("PIPELINE_WORKSPACE_ACCESS_MODE", "ReadWriteOnce")],
+            "resources": {
+                "requests": {"storage": env("PIPELINE_WORKSPACE_SIZE", "5Gi")}
+            },
+        },
+    },
+}
+sc = env("PIPELINE_WORKSPACE_STORAGE_CLASS")
+if sc:
+    workspace["volumeClaimTemplate"]["spec"]["storageClassName"] = sc
+
+doc = {
+    "apiVersion": "tekton.dev/v1",
+    "kind": "PipelineRun",
+    "metadata": {"generateName": env("PREFIX")},
+    "spec": {
+        "pipelineRef": {"name": "acceptance-ui-tests"},
+        "params": [{"name": n, "value": v} for n, v in params],
+        "timeouts": {"pipeline": "3h"},
+        "workspaces": [workspace],
+    },
+}
+
+with open(out, "w", encoding="utf-8") as f:
+    yaml.safe_dump(doc, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+PY
 
   pr_name=$(oc create -f "$pr" -n "$NS" -o jsonpath='{.metadata.name}') &&
   echo "PipelineRun: pipelinerun.tekton.dev/${pr_name}" &&
-  echo "    SEND_SLACK_NOTIFICATION=$(oc get pipelinerun "$pr_name" -n "$NS" -o jsonpath='{.spec.params[?(@.name=="SEND_SLACK_NOTIFICATION")].value}')"
+  echo "    SEND_SLACK_NOTIFICATION=$(oc get pipelinerun "$pr_name" -n "$NS" -o jsonpath='{.spec.params[?(@.name=="SEND_SLACK_NOTIFICATION")].value}')" &&
+  echo "    KEEP_CLUSTER=$(oc get pipelinerun "$pr_name" -n "$NS" -o jsonpath='{.spec.params[?(@.name=="KEEP_CLUSTER")].value}')"
 }
 
 preflight() {
   command -v oc >/dev/null || die "oc CLI required"
 
   NS="${NAMESPACE:-pipelines-ci}"
+
+  # UI PipelineRun targets an existing cluster only (same as run-ui-workflow.sh).
+  if is_provisioned_installer; then
+    die "INSTALLER=${INSTALLER} is not supported for UI.
+Provision first (e.g. ./scripts/hack/provision-cluster-local.sh), copy
+.clusters/<name>/cluster.env into env/.env.acceptance-ui with INSTALLER=none, then re-run."
+  fi
 
   for v in CLUSTER_NAME OPERATOR_VERSION CONSOLE_URL; do
     [[ -n "${!v:-}" ]] || die "$v required in $ENV_FILE"
@@ -276,17 +288,24 @@ preflight() {
     || die "API_URL required in $ENV_FILE"
   [[ -n "${CONSOLE_USERNAME:-}${KUBEADMIN_USER:-}" ]] \
     || die "CONSOLE_USERNAME required in $ENV_FILE"
-  [[ -n "${CONSOLE_PASSWORD:-}${KUBEADMIN_PASSWORD:-}${OC_TOKEN:-}" ]] \
-    || die "CONSOLE_PASSWORD (or OC_TOKEN) required in $ENV_FILE"
+  # Browser login needs a password; OC_TOKEN alone is not enough for AUTH_TYPE=kube:admin.
+  [[ -n "${CONSOLE_PASSWORD:-}${KUBEADMIN_PASSWORD:-}" ]] \
+    || die "CONSOLE_PASSWORD (or KUBEADMIN_PASSWORD) required in $ENV_FILE"
 
   validate_operator_env || exit 1
 
-  if ! is_provisioned_installer; then
+  cluster_secret_exists "$NS" \
+    || die "secret $(cluster_secret_name) missing in $NS (run ./scripts/hack/setup-pipelines-ci.sh)"
+  validate_ui_cluster_secret "$NS" || exit 1
+  # FORCE_CLUSTER_SECRET may have deleted a stale secret — recreate from current env.
+  if ! cluster_secret_exists "$NS"; then
+    bash "$SCRIPT_DIR/create-secrets.sh" || die "create-secrets.sh failed (recreate after secret rotate)"
     cluster_secret_exists "$NS" \
-      || die "secret $(cluster_secret_name) missing in $NS (run ./scripts/hack/setup-pipelines-ci.sh)"
+      || die "secret $(cluster_secret_name) still missing after recreate"
+    validate_ui_cluster_secret "$NS" || exit 1
   fi
 
-  # Auto-create test secrets if missing
+  # Auto-create other test secrets if missing
   if ! oc get secret github -n "$NS" &>/dev/null; then
     bash "$SCRIPT_DIR/create-secrets.sh" || die "create-secrets.sh failed"
   fi
@@ -308,7 +327,7 @@ preflight
 resolve_from_ci_config
 
 [[ -n "${GIT_UI_TESTS_BRANCH:-}" ]] \
-  || die "GIT_UI_TESTS_BRANCH required (set in $ENV_FILE, OPENSHIFT_VERSION=4.xx, or add to ci-config.yaml)"
+  || die "GIT_UI_TESTS_BRANCH required (set in $ENV_FILE, OPENSHIFT_VERSION=4.xx|stable-4.xx, or add to ci-config.yaml)"
 
 MARKERS="${MARKERS:-sanity}"
 
@@ -319,15 +338,15 @@ case "${INSTALLER,,}" in
 esac
 _osp_short=$(echo "${OPERATOR_VERSION}" | sed 's/\.//g')
 _env_short="${OPERATOR_ENVIRONMENT:-prod}"
+_ocp_minor=$(detect_ocp_minor || true)
 _ocp_short=""
-if command -v oc &>/dev/null; then
-  _ocp_short=$(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null \
-    | sed 's/\([0-9]*\)\.\([0-9]*\).*/\1\2/' || true)
+if [[ -n "$_ocp_minor" ]]; then
+  _ocp_short="${_ocp_minor//./}"
 fi
 [[ -z "$_ocp_short" ]] && _ocp_short="ocp"
 PREFIX="acceptance-ui-tests-${_installer_tag}${_osp_short}-${_env_short}-on-${_ocp_short}-"
 
-echo "=== PipelineRun → ${NS}  pipeline=acceptance-ui-tests  installer=${INSTALLER:-cluster-platforms}  cluster=${CLUSTER_NAME}  operator=${OPERATOR_VERSION}  channel=${CHANNEL}  ui-tests-branch=${GIT_UI_TESTS_BRANCH} ==="
+echo "=== PipelineRun → ${NS}  pipeline=acceptance-ui-tests  installer=${INSTALLER:-none}  cluster=${CLUSTER_NAME}  operator=${OPERATOR_VERSION}  channel=${CHANNEL}  ui-tests-branch=${GIT_UI_TESTS_BRANCH} ==="
 echo "    console: ${CONSOLE_URL}  user=${CONSOLE_USERNAME:-${KUBEADMIN_USER:-kubeadmin}}"
 echo "    markers: ${MARKERS}"
 echo "    app_timeout: ${APP_TIMEOUT:-90000}  auth_type: ${AUTH_TYPE:-kube:admin}  capture_screenshots: ${CAPTURE_SCREENSHOTS:-true}  capture_recordings: ${CAPTURE_RECORDINGS:-true}  upload_recordings_on_failure: ${UPLOAD_RECORDINGS_ON_FAILURE:-false}"

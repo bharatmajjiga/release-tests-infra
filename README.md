@@ -136,20 +136,33 @@ This:
 
 ## Running UI acceptance tests
 
-Copy `env/env.acceptance-ui.template` to `env/.env.acceptance-ui`, fill in cluster creds, operator version, and UI markers, then run:
+UI targets an **existing cluster** only (`INSTALLER=none` or `cluster-platforms`). In-pipeline `INSTALLER=aws-ipi` / `aro` is not supported — provision first, then point the UI env at that cluster.
 
 ```bash
+# 1. (Optional) provision a cluster locally, then copy connection fields
+ENV_FILE=env/.env ./scripts/hack/provision-cluster-local.sh
+#    → writes .clusters/<name>/cluster.env (API_URL, CONSOLE_URL, passwords, INSTALLER=none)
+#    ARO / other installers: provision outside this repo the same way.
+
+# 2. Create the UI env file and paste cluster.env + operator/marker settings
 cp env/env.acceptance-ui.template env/.env.acceptance-ui
+cat .clusters/<name>/cluster.env >> env/.env.acceptance-ui
+#    edit OPERATOR_VERSION, OPERATOR_ENVIRONMENT, MARKERS, etc.
+
+# 3. Install OSP (+ optional logging/serverless), apply Tekton, submit UI PipelineRun
 ENV_FILE=env/.env.acceptance-ui ./scripts/run-ui-workflow.sh
 ```
 
 This:
 
 1. `create-secrets.sh` — K8s secrets from `ENV_FILE` or Vault
-2. `setup-pipelines-ci.sh` — namespace, cluster secret, Tekton tasks + pipelines
-3. `create-pipelinerun-ui.sh` — submits the `acceptance-ui-tests` PipelineRun
+2. Optional logging / serverless install (when flags are true)
+3. `setup-pipelines-ci.sh` — OSP install (when `INSTALL_PIPELINES_OPERATOR=true`), console plugin, Tekton tasks + pipelines
+4. `create-pipelinerun-ui.sh` — submits the `acceptance-ui-tests` PipelineRun
 
-UI credentials use `API_URL` (required; mapped to infra `APISERVER`), `CONSOLE_URL` (required), `CONSOLE_USERNAME`, and `CONSOLE_PASSWORD` (mapped to kubeadmin fields for cluster secrets / `oc login`). OSP (and optional logging/serverless) install runs in the **infra workflow** (`setup-pipelines-ci` / `run-ui-workflow`). The PipelineRun always passes `INSTALL_PIPELINES_OPERATOR=false` to `release-ui-tests` for now; `INSTALL_LOGGING_OPERATOR` / `INSTALL_SERVERLESS_OPERATOR` are still forwarded. Framework product-install is deferred.
+UI credentials use `API_URL` (required; mapped to infra `APISERVER`), `CONSOLE_URL` (required), `CONSOLE_USERNAME`, and `CONSOLE_PASSWORD` (required for browser login; mapped to kubeadmin fields). OSP (and optional logging/serverless) install runs in the **infra workflow**. The PipelineRun always passes `INSTALL_PIPELINES_OPERATOR=false` to `release-ui-tests` for now; `INSTALL_LOGGING_OPERATOR` / `INSTALL_SERVERLESS_OPERATOR` are still forwarded. Framework product-install is deferred.
+
+Defaults / safety: `KEEP_CLUSTER=true` for the UI path (existing cluster). If `cluster-${CLUSTER_NAME}` already exists but its `api-url` / `installer` does not match the env file, the workflow fails fast; set `FORCE_CLUSTER_SECRET=true` to delete and recreate that secret from the current env.
 
 Or PipelineRun only (after setup):
 

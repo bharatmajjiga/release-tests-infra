@@ -45,14 +45,18 @@ apply_secret() { "$@" | oc apply -n "$NAMESPACE" -f -; CREATED=$((CREATED + 1));
 render_secret() {
   local tmpl="$1"; shift
   python3 - "$tmpl" "$@" <<'PY'
+import re
 import sys
 content = open(sys.argv[1], encoding="utf-8").read()
 args = sys.argv[2:]
 if len(args) % 2 != 0:
     sys.stderr.write("render_secret: expected PLACEHOLDER value pairs\n")
     sys.exit(1)
-for i in range(0, len(args), 2):
-    content = content.replace("$" + args[i], args[i + 1])
+# Single-pass map: never re-scan values already inserted (avoids nested $PLACEHOLDER clobber).
+repl = {"$" + args[i]: args[i + 1] for i in range(0, len(args), 2)}
+pattern = re.compile("|".join(re.escape(k) for k in sorted(repl, key=len, reverse=True))) if repl else None
+if pattern is not None:
+    content = pattern.sub(lambda m: repl[m.group(0)], content)
 sys.stdout.write(content)
 PY
 }

@@ -231,14 +231,23 @@ spec:
           summary_failed=""
         fi
 
+        # Escape filenames used in public index.html (text + href).
+        html_escape() {
+          python3 -c 'import html,sys; print(html.escape(sys.argv[1], quote=True))' "$1"
+        }
+        href_encode() {
+          python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="._-~"))' "$1"
+        }
+
         # Generate index.html with summary and links to each artifact
         INDEX_FILE=$(mktemp)
+        PIPELINE_RUN_ESC=$(html_escape "${PIPELINE_RUN}")
         cat > "$INDEX_FILE" <<HTMLEOF
         <!DOCTYPE html>
         <html lang="en"><head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>${PIPELINE_RUN} - Test Artifacts</title>
+        <title>${PIPELINE_RUN_ESC} - Test Artifacts</title>
         <style>
           * { box-sizing: border-box; }
           body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 900px; margin: 0 auto; padding: 2em 1.5em; background: #f8f9fa; color: #212529; line-height: 1.6; }
@@ -263,14 +272,14 @@ spec:
           footer { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid #dee2e6; color: #adb5bd; font-size: 0.82em; }
         </style></head><body>
         <a class="back" href="../../index.html">&larr; Back to all runs</a>
-        <h1>${PIPELINE_RUN}</h1>
-        <p class="meta">Operator: ${OPERATOR_VERSION:-unknown} | Uploaded: $(date -u '+%Y-%m-%d %H:%M UTC') | Auto-deletes in 30 days</p>
+        <h1>${PIPELINE_RUN_ESC}</h1>
+        <p class="meta">Operator: $(html_escape "${OPERATOR_VERSION:-unknown}") | Uploaded: $(date -u '+%Y-%m-%d %H:%M UTC') | Auto-deletes in 30 days</p>
         HTMLEOF
 
         if [[ "$summary_status" == "FAILED" ]]; then
-          echo "<div class=\"summary summary-fail\"><strong>${summary_detail}</strong><br><span class=\"meta\">${summary_failed}</span></div>" >> "$INDEX_FILE"
+          echo "<div class=\"summary summary-fail\"><strong>$(html_escape "${summary_detail}")</strong><br><span class=\"meta\">$(html_escape "${summary_failed}")</span></div>" >> "$INDEX_FILE"
         else
-          echo "<div class=\"summary summary-pass\"><strong>${summary_detail}</strong></div>" >> "$INDEX_FILE"
+          echo "<div class=\"summary summary-pass\"><strong>$(html_escape "${summary_detail}")</strong></div>" >> "$INDEX_FILE"
         fi
 
         echo '<h2>Test Results</h2><ul>' >> "$INDEX_FILE"
@@ -279,10 +288,12 @@ spec:
           fname=$(basename "$f")
           suite_name="${fname%.result}"
           content=$(tr -d '\n' < "$f")
+          href=$(href_encode "$fname")
+          label=$(html_escape "$suite_name")
           if result_is_pass "$content"; then
-            echo "<li><a href=\"${fname}\" class=\"pass\">${suite_name}</a> <span class=\"badge badge-pass\">PASS</span></li>" >> "$INDEX_FILE"
+            echo "<li><a href=\"${href}\" class=\"pass\">${label}</a> <span class=\"badge badge-pass\">PASS</span></li>" >> "$INDEX_FILE"
           else
-            echo "<li><a href=\"${fname}\" class=\"fail\">${suite_name}</a> <span class=\"badge badge-fail\">FAIL</span></li>" >> "$INDEX_FILE"
+            echo "<li><a href=\"${href}\" class=\"fail\">${label}</a> <span class=\"badge badge-fail\">FAIL</span></li>" >> "$INDEX_FILE"
           fi
         done
         echo "</ul>" >> "$INDEX_FILE"
@@ -295,7 +306,9 @@ spec:
           icon="📄"
           [[ "$fname" == *.xml ]] && icon="📊"
           [[ "$fname" == *.log ]] && icon="📋"
-          echo "<li><a href=\"${fname}\">${icon} ${fname}</a> <span class=\"size\">${size}</span></li>" >> "$INDEX_FILE"
+          href=$(href_encode "$fname")
+          label=$(html_escape "$fname")
+          echo "<li><a href=\"${href}\">${icon} ${label}</a> <span class=\"size\">${size}</span></li>" >> "$INDEX_FILE"
         done
         echo "</ul>" >> "$INDEX_FILE"
 
@@ -306,7 +319,9 @@ spec:
           size=$(du -h "$f" | cut -f1)
           icon="🖼"
           [[ "$fname" == *.webm ]] && icon="🎬"
-          echo "<li><a href=\"${fname}\">${icon} ${fname}</a> <span class=\"size\">${size}</span></li>" >> "$INDEX_FILE"
+          href=$(href_encode "$fname")
+          label=$(html_escape "$fname")
+          echo "<li><a href=\"${href}\">${icon} ${label}</a> <span class=\"size\">${size}</span></li>" >> "$INDEX_FILE"
         done
         echo "</ul>" >> "$INDEX_FILE"
 
